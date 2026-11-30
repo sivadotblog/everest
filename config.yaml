@@ -78,6 +78,22 @@ analyzer:
   # with only its leg counts, and skipped by generate_data.py when it is a
   # loser at every threshold. Per threshold — the set moves with the slider.
   loser_max_up_down_ratio: 1.45
+  # BUY-signal expiry: every -N% leg is a BUY with its own +N% target (that
+  # close x (1 + N%)). One that hasn't closed at its target within this many
+  # trading days EXPIRES ("BUY expired: exit") — stateless, from Everest's
+  # own signal, never anyone's fill. Backtest 2024-01 -> 2026-11 (top-15
+  # list, 10 slots, $100k): 90 days $174k vs no expiry $154k, better from
+  # 24/24 monthly start dates; 40 days was too short ($127k).
+  buy_expiry_trading_days: 90
+  # Look-alike grouping (display only — ranks untouched): a ticker whose
+  # daily returns over the trailing twin_window_days bars correlate at or
+  # above twin_min_corr with a higher-ranked ticker, AND whose volatility is
+  # within twin_max_vol_ratio of it, is folded under it. SPXL/UPRO = same
+  # fund (1.00), SMH/SOXX 0.99: listing both doubles a bet. The vol check
+  # keeps SPY/QQQ apart from SPXL (corr ~1.0, but a third of the moves).
+  twin_min_corr: 0.9
+  twin_window_days: 252
+  twin_max_vol_ratio: 1.25
   
 
   # Leveraged ETFs (TQQQ, SOXL, ...) are part of the universe. The old

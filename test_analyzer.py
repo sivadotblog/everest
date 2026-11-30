@@ -10,9 +10,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from reliability import (SIGNAL_BUY, SIGNAL_SELL, compute_oscillation_summary,
-                         find_threshold_events, fit_growth_trend)
-from report import build_leaderboard, compute_leaderboard_rows
+from reliability import (SIGNAL_BUY, SIGNAL_SELL, buy_signal_status,
+                         compute_oscillation_summary, find_threshold_events,
+                         fit_growth_trend)
+from report import build_leaderboard, compute_leaderboard_rows, mark_twins
 
 # ---------------------------------------------------------------------------
 # fixtures
@@ -541,6 +542,10 @@ def test_leaderboard_payloads_one_per_threshold():
         "min_events": 10,
         "min_history_fraction": 0.9,
         "loser_max_up_down_ratio": None,     # gate off: these read full rows
+        "buy_expiry_trading_days": 90,
+        "twin_min_corr": 0.9,
+        "twin_window_days": 252,
+        "twin_max_vol_ratio": 1.25,
     }
     payloads = _leaderboard_payloads(
         prices, {"OSC": "test"}, as_of, [5.0, 10.0], years=5, a=a,
@@ -583,6 +588,10 @@ def test_leaderboard_payloads_flags_short_history():
         "min_events": 10,
         "min_history_fraction": 0.9,
         "loser_max_up_down_ratio": None,     # gate off: these read full rows
+        "buy_expiry_trading_days": 90,
+        "twin_min_corr": 0.9,
+        "twin_window_days": 252,
+        "twin_max_vol_ratio": 1.25,
     }
     # years=3 -> min_history_years = 2.7: OSC's 2.95y clears it, YOUNG's
     # 0.05y doesn't.
@@ -788,3 +797,139 @@ def test_growth_trend_matches_chart_js():
         assert js is not None
         for a, b in zip(py, js):
             assert a == pytest.approx(b, rel=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# BUY-signal tracker: per-signal +N% target and expiry clock
+# ---------------------------------------------------------------------------
+
+def _dip_then(after, n_after):
+    """100 flat, one close at 89 (a -11% leg: BUY at 89, target 97.9), then
+    ``n_after`` closes at ``after``."""
+    return make_prices([100.0] * 5 + [89.0] + [after] * n_after)
+
+
+def _buys(prices, expiry=90, window=30):
+    return compute_oscillation_summary(prices, threshold_pct=10.0,
+                                       recent_window_days=window,
+                                       buy_expiry_days=expiry)
+
+
+def test_buy_tracker_off_by_default():
+    s = compute_oscillation_summary(_dip_then(90.0, 10), threshold_pct=10.0)
+    assert s["open_buys"] == [] and s["expired_buys"] == [] and s["n_open_buys"] == 0
+
+
+def test_open_buy_carries_target_and_clock():
+    s = _buys(_dip_then(90.0, 10))
+    assert s["n_open_buys"] == 1
+    b = s["open_buys"][0]
+    assert b["price"] == 89.0
+    assert b["target"] == pytest.approx(97.9)
+    assert b["age_days"] == 10 and b["days_left"] == 80
+
+
+def test_harvested_buy_drops_off():
+    # 97.9 is exactly +10% from 89 -> harvested on that close.
+    s = _buys(_dip_then(97.9, 10))
+    assert s["open_buys"] == [] and s["expired_buys"] == []
+
+
+def test_buy_expires_after_n_trading_days():
+    s = _buys(_dip_then(85.0, 95), window=30)
+    assert s["open_buys"] == []
+    (e,) = s["expired_buys"]
+    assert e["price"] == 89.0 and e["exit_price"] == 85.0
+    assert e["exit_return_pct"] == pytest.approx(-4.49, abs=0.01)
+    prices = _dip_then(85.0, 95)
+    assert e["expired_on"] == prices["date"].iloc[5 + 90].strftime("%Y-%m-%d")
+
+
+def test_buy_open_one_bar_before_expiry():
+    s = _buys(_dip_then(85.0, 89))
+    assert s["expired_buys"] == []
+    assert s["open_buys"][0]["days_left"] == 1
+
+
+def test_old_expiry_falls_out_of_recent_window():
+    # Expired 60 bars (~84 calendar days) ago: past a 30-day notice window.
+    s = _buys(_dip_then(85.0, 150), window=30)
+    assert s["open_buys"] == [] and s["expired_buys"] == []
+
+
+def test_target_hit_after_expiry_still_counts_as_expired():
+    prices = make_prices([100.0] * 5 + [89.0] + [85.0] * 90 + [98.0] * 5)
+    s = _buys(prices, window=60)
+    assert len(s["expired_buys"]) == 1
+
+
+def test_each_rung_keeps_its_own_target():
+    # 100 -> 89 (rung 1, target 97.9) -> 79 (rung 2, -11.2%, target 86.9).
+    # The anchor SELL drops to 86.9, but rung 1 keeps 97.9.
+    prices = make_prices([100.0] * 5 + [89.0] * 5 + [79.0] * 5)
+    s = _buys(prices)
+    assert [b["price"] for b in s["open_buys"]] == [89.0, 79.0]
+    assert [b["target"] for b in s["open_buys"]] == [pytest.approx(97.9), pytest.approx(86.9)]
+    assert s["action_price"] == pytest.approx(86.9)
+    # A bounce to 87 harvests rung 2 only.
+    s2 = _buys(make_prices([100.0] * 5 + [89.0] * 5 + [79.0] * 5 + [87.0] * 3))
+    assert [b["price"] for b in s2["open_buys"]] == [89.0]
+
+
+def test_buy_signal_status_matches_summary():
+    prices = _dip_then(90.0, 10)
+    events = find_threshold_events(prices, 10.0)
+    direct = buy_signal_status(prices, events, 10.0, 90,
+                               prices["date"].iloc[-1].date(), 30)
+    assert direct["open_buys"] == _buys(prices)["open_buys"]
+
+
+# ---------------------------------------------------------------------------
+# look-alike grouping (display only)
+# ---------------------------------------------------------------------------
+
+def _twin_prices():
+    a = sine_prices()
+    b = a.assign(close=a["close"] * 1.5)               # same moves, other price
+    c = sine_prices(period=23, amp=14.0)                # unrelated rhythm
+    return {"AAA": a, "BBB": b, "CCC": c}
+
+
+def test_twins_off_by_default():
+    prices = _twin_prices()
+    as_of = prices["AAA"]["date"].iloc[-1]
+    rows = compute_leaderboard_rows(prices, {}, as_of, 10.0, 30)
+    assert all("twin_of" not in r for r in rows)
+
+
+def test_lookalike_folds_under_higher_ranked_leader():
+    prices = _twin_prices()
+    as_of = prices["AAA"]["date"].iloc[-1]
+    base = compute_leaderboard_rows(prices, {}, as_of, 10.0, 30)
+    rows = compute_leaderboard_rows(prices, {}, as_of, 10.0, 30, twin_min_corr=0.9)
+    by = {r["ticker"]: r for r in rows}
+    # AAA and BBB tie on every stat; the ticker tiebreak puts AAA first.
+    assert by["BBB"]["twin_of"] == "AAA" and by["BBB"]["twin_corr"] == pytest.approx(1.0)
+    assert by["AAA"]["twin_of"] is None and by["AAA"]["twins"] == ["BBB"]
+    assert by["CCC"]["twin_of"] is None
+    # Display-only: the order is exactly what it was without grouping.
+    assert [r["ticker"] for r in rows] == [r["ticker"] for r in base]
+
+
+def test_leveraged_version_not_grouped_with_base():
+    """Same direction, triple the moves: corr 1.0 but a different bet."""
+    a = sine_prices()
+    r = a["close"].pct_change().fillna(0)
+    triple = a.assign(close=100.0 * (1 + 3 * r).cumprod())
+    rows = [{"ticker": "BASE", "loser": False}, {"ticker": "X3", "loser": False}]
+    mark_twins(rows, {"BASE": a, "X3": triple}, 0.9)
+    assert rows[1]["twin_of"] is None
+    mark_twins(rows, {"BASE": a, "X3": triple}, 0.9, max_vol_ratio=4.0)
+    assert rows[1]["twin_of"] == "BASE"
+
+
+def test_losers_never_grouped():
+    prices = _twin_prices()
+    rows = [{"ticker": "AAA", "loser": False}, {"ticker": "BBB", "loser": True}]
+    mark_twins(rows, prices, 0.9)
+    assert rows[1]["twin_of"] is None and rows[0]["twins"] == []

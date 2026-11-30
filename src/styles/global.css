@@ -626,3 +626,11 @@ code {
   .tb-filter-bar { gap: 0.5rem; }
   .tb-filter-group input { width: 80px; }
 }
+
+/* Open-BUY signal chips and look-alike badges (leaderboard) */
+.buy-chip { display: inline-block; font-size: 0.75em; font-weight: 600; padding: 2px 7px; border-radius: 20px;
+  background: var(--up-bg, #e0f2fe); color: var(--up, #0369a1); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.buy-chip--late { background: var(--down-bg, #fff7ed); color: var(--down, #c2410c); }
+.buy-chip--expired { background: var(--down, #c2410c); color: var(--bg, #fff); }
+.twin-chip { display: inline-block; font-size: 0.72em; font-weight: 700; padding: 1px 6px; border-radius: 20px;
+  border: 1px solid var(--border, #e2e8f0); color: var(--fg-muted, #4a5568); cursor: help; }

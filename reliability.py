@@ -117,6 +117,15 @@ DEFAULT_MIN_HISTORY_YEARS = None
 # n_up <= ratio * n_down has no clear up/down edge and moves to the Losers page.
 DEFAULT_LOSER_MAX_UP_DOWN_RATIO = None
 
+# BUY-signal expiry: every -N% leg is a BUY signal with its own +N% target
+# (the signal's close x (1 + N%)). A signal that hasn't closed at its target
+# within this many trading days EXPIRES — the stateless exit for a dip that
+# never resolved. Backtest 2024-01 -> 2026-11 (top-15 list, 10 slots): a
+# 90-day expiry beat hold-until-target from 24 of 24 monthly start dates
+# ($174k vs $154k on $100k); 40 days was too short, 60-120 all worked.
+# None means off (the pure-function default); production passes config.
+DEFAULT_BUY_EXPIRY_DAYS = None
+
 # Direction labels for action_side: which side the next threshold event
 # would print (BUY = the next event would be a down leg you could buy;
 # SELL = the next event would be an up leg you could sell). Whether and when
@@ -161,6 +170,59 @@ def find_threshold_events(df: pd.DataFrame, threshold_pct: float) -> pd.DataFram
             anchor_price = price
 
     return pd.DataFrame(events)
+
+
+def buy_signal_status(prices: pd.DataFrame, events: pd.DataFrame,
+                      threshold_pct: float, expiry_days: int,
+                      as_of: date, recent_window_days: int) -> dict:
+    """Track every BUY signal (each -N% leg) against its own +N% target.
+
+    Stateless: the "entry" is the signal's own close, never anyone's real
+    fill, so every viewer sees the same thing. Each BUY resolves as
+
+      * harvested — some later close reached ``price * (1 + N%)``;
+      * expired   — ``expiry_days`` trading days (price bars) passed without
+                    that close; the exit is the close on the expiry bar;
+      * open      — neither yet.
+
+    Unlike the anchor-based SELL level (which drops with every deeper leg),
+    each BUY keeps its own target, so a chain of dips shows one open signal
+    per rung.
+
+    Returns ``open_buys`` (oldest first: date, price, target, age_days,
+    days_left) and ``expired_buys`` (signals whose expiry bar falls in the
+    trailing ``recent_window_days``: date, price, target, expired_on,
+    exit_price, exit_return_pct) — the "BUY expired: exit" notices.
+    """
+    out = {"open_buys": [], "expired_buys": []}
+    closes = prices["close"].to_numpy(dtype=float)
+    dates = pd.DatetimeIndex(prices["date"])
+    last = len(closes) - 1
+    window_start = as_of - timedelta(days=recent_window_days)
+    downs = events[events["direction"] == "down"]
+    for ev_date, ev_price in zip(downs["date"], downs["price"]):
+        i = int(dates.searchsorted(pd.Timestamp(ev_date)))
+        p = float(ev_price)
+        target = p * (1 + threshold_pct / 100)
+        after = closes[i + 1:i + 1 + expiry_days]
+        # Same comparison as find_threshold_events, so a harvest here is
+        # exactly a close that would have printed a +N% leg from this price.
+        if np.any((after - p) / p * 100 >= threshold_pct):
+            continue
+        sig = {"date": dates[i].strftime("%Y-%m-%d"), "price": round(p, 4),
+               "target": round(target, 4)}
+        age = last - i
+        if age < expiry_days:
+            out["open_buys"].append({**sig, "age_days": age,
+                                     "days_left": expiry_days - age})
+            continue
+        j = i + expiry_days
+        if dates[j].date() > window_start:
+            out["expired_buys"].append({
+                **sig, "expired_on": dates[j].strftime("%Y-%m-%d"),
+                "exit_price": round(float(closes[j]), 4),
+                "exit_return_pct": round((closes[j] / p - 1) * 100, 2)})
+    return out
 
 
 def _cagr_and_max_drawdown(close: np.ndarray, span_days: int) -> tuple[float, float]:
@@ -239,7 +301,8 @@ def compute_oscillation_summary(prices: pd.DataFrame,
                                 chained_deep_run_len: int = DEFAULT_CHAINED_DEEP_RUN_LEN,
                                 chained_deep_run_count: int = DEFAULT_CHAINED_DEEP_RUN_COUNT,
                                 min_events: int = DEFAULT_MIN_EVENTS,
-                                min_history_years: float | None = DEFAULT_MIN_HISTORY_YEARS) -> dict:
+                                min_history_years: float | None = DEFAULT_MIN_HISTORY_YEARS,
+                                buy_expiry_days: int | None = DEFAULT_BUY_EXPIRY_DAYS) -> dict:
     """One ticker's oscillation summary over the supplied price window.
 
     Parameters
@@ -283,8 +346,11 @@ def compute_oscillation_summary(prices: pd.DataFrame,
     price, not a recommendation — whether and when to act is the investor's
     call), ``pct_to_action`` (signed % from current_price to action_price —
     negative on a BUY row, positive on a SELL row, so sorting by it surfaces
-    tickers closest to their next threshold event), and ``recent_events``
-    (every event in the trailing window, oldest first).
+    tickers closest to their next threshold event), ``recent_events``
+    (every event in the trailing window, oldest first), and — when
+    ``buy_expiry_days`` is set — ``open_buys`` / ``expired_buys`` /
+    ``n_open_buys`` (every unresolved BUY signal with its own +N% target and
+    expiry clock; see ``buy_signal_status``).
     """
     out = {
         "n_up": 0,
@@ -320,6 +386,9 @@ def compute_oscillation_summary(prices: pd.DataFrame,
         "action_price": None,
         "pct_to_action": None,
         "recent_events": [],
+        "open_buys": [],
+        "expired_buys": [],
+        "n_open_buys": 0,
     }
 
     if prices is None or len(prices) < 2:
@@ -458,4 +527,9 @@ def compute_oscillation_summary(prices: pd.DataFrame,
         {"date": d.strftime("%Y-%m-%d"), "direction": dirn}
         for d, dirn in zip(in_window["date"], in_window["direction"])
     ]
+
+    if buy_expiry_days:
+        out.update(buy_signal_status(prices, ev, threshold_pct, buy_expiry_days,
+                                     as_of, recent_window_days))
+        out["n_open_buys"] = len(out["open_buys"])
     return out

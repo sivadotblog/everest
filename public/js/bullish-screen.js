@@ -27,6 +27,20 @@
 
   const signed = (v) => `${v > 0 ? "+" : ""}${fmt(v, 1)}`;
 
+  // Set from the loaded payload: the leg size and the BUY-signal expiry clock.
+  let currentThreshold = 10;
+  let currentExpiryDays = 90;
+  const fmtThreshold = () => `${currentThreshold}`;
+  const expiryDays = () => currentExpiryDays;
+
+  // Sort key for the Open BUYs column: expired notices first, then the open
+  // signal closest to expiry; rows with no signal last.
+  function buyUrgency(r) {
+    if ((r.expired_buys || []).length) return -1;
+    const left = (r.open_buys || []).map((b) => b.days_left);
+    return left.length ? Math.min(...left) : Number.MAX_SAFE_INTEGER;
+  }
+
   // ---- Scatter chart ----
   function renderScatter(el, results) {
     // Candidates only: downtrenders can print many up-legs while bleeding out,
@@ -34,9 +48,11 @@
     // their leg count by riding deep BUY chains, and thin/short histories
     // have no denominator (too few legs, or too little calendar span) —
     // all would look attractive here without being repeatable dip-cyclers.
+    // Look-alikes are dropped too: a fund folded under its twin would just
+    // stack a second dot on the same spot.
     const candidates = results.filter((r) =>
       r.trend_positive && !r.parabolic && !r.chained_dips &&
-      !r.thin_history && !r.short_history);
+      !r.thin_history && !r.short_history && !r.twin_of);
     const others = candidates.filter((r) => r.ticker !== HIGHLIGHT);
     const zeta = candidates.find((r) => r.ticker === HIGHLIGHT);
 
@@ -129,8 +145,29 @@
       } else if (r.short_history) {
         warn = ` <span title="short history (only ${fmt(r.span_years, 1)}y of price data) — the rate is computed over a span this ticker never lived through; ranked below proven oscillators" style="cursor:help;">🐣</span>`;
       }
+      let twin = "";
+      if (r.twin_of) {
+        twin = ` <span class="twin-chip" title="Look-alike of ${r.twin_of}: daily returns over the last year correlate at ${fmt(r.twin_corr, 2)} with similar volatility — one bet, not two. Hidden unless “Show look-alikes” is on.">≈ ${r.twin_of}</span>`;
+      } else if ((r.twins || []).length) {
+        twin = ` <span class="twin-chip" title="Moves like: ${r.twins.join(", ")} (daily-return correlation ≥ 0.9 over the last year, similar volatility). Those are hidden as look-alikes — one bet, not ${r.twins.length + 1}.">≈+${r.twins.length}</span>`;
+      }
       const chartUrl = `${siteBase()}/chart/?ticker=${encodeURIComponent(t)}`;
-      return `<a href="${chartUrl}" style="font-weight:700;color:var(--accent,#0284c7);">${t}</a>${warn}`;
+      return `<a href="${chartUrl}" style="font-weight:700;color:var(--accent,#0284c7);">${t}</a>${warn}${twin}`;
+    };
+
+    const openBuysFmt = (cell) => {
+      const r = cell.getRow().getData();
+      const chips = (r.expired_buys || []).map((b) =>
+        `<span class="buy-chip buy-chip--expired" title="BUY of ${b.date} at ${fmt(b.price, 2)} missed its +${fmtThreshold()}% target (${fmt(b.target, 2)}) for ${expiryDays()} trading days. Expired ${b.expired_on} at ${fmt(b.exit_price, 2)} (${signed(b.exit_return_pct)}% from the signal).">Expired ${b.expired_on.slice(5)}: exit ${signed(b.exit_return_pct)}%</span>`);
+      (r.open_buys || []).forEach((b) => {
+        const late = b.days_left <= 20 ? " buy-chip--late" : "";
+        chips.push(`<span class="buy-chip${late}" title="BUY signal ${b.date} at ${fmt(b.price, 2)}. Target ${fmt(b.target, 2)} (+${fmtThreshold()}% from the signal's close). Day ${b.age_days} of ${expiryDays()}: expires in ${b.days_left} trading days if the target doesn't close first.">${fmt(b.price, 2)} → ${fmt(b.target, 2)} · ${b.age_days}/${expiryDays()}d</span>`);
+      });
+      // Several signals (a chain of dips) stack instead of truncating.
+      cell.getElement().style.whiteSpace = "normal";
+      return chips.length
+        ? `<div style="display:flex;flex-wrap:wrap;gap:3px;">${chips.join("")}</div>`
+        : `<span style="opacity:0.35;">—</span>`;
     };
 
     const num = (d) => (cell) => fmt(cell.getValue(), d);
@@ -154,6 +191,11 @@
             return `<span title="${v}" style="color:var(--fg-muted,#4a5568);">${short}</span>`;
           } },
         { title: "Price", field: "current_price", sorter: "number", hozAlign: "right", width: 90, formatter: num(2) },
+        { title: "Open BUYs", field: "open_buys", hozAlign: "left", width: 250, formatter: openBuysFmt,
+          variableHeight: true,
+          // Most urgent first on the default click: expired notices, then the
+          // fewest days left; rows with no signal sort last.
+          sorter: (a, b, aRow, bRow) => buyUrgency(aRow.getData()) - buyUrgency(bRow.getData()) },
         { title: "Trend growth", field: "trend_growth_pct", sorter: "number",
           sorterParams: { alignEmptyValues: "bottom" }, hozAlign: "right", width: 140,
           formatter: (cell) => {
@@ -272,6 +314,9 @@
     if (document.getElementById("f-recent")?.getAttribute("aria-pressed") === "true") {
       filters.push({ field: (d) => (d.recent_events || []).length > 0 });
     }
+    if (document.getElementById("f-twins")?.getAttribute("aria-pressed") !== "true") {
+      filters.push({ field: (d) => !d.twin_of });
+    }
     tabulatorInstance.setFilter(filters);
   }
 
@@ -288,10 +333,18 @@
       applyFilters();
       saveState();
     });
+    const twinsBtn = document.getElementById("f-twins");
+    twinsBtn?.addEventListener("click", () => {
+      twinsBtn.setAttribute("aria-pressed", String(twinsBtn.getAttribute("aria-pressed") !== "true"));
+      applyFilters();
+      saveState();
+    });
     document.getElementById("f-reset")?.addEventListener("click", () => {
       document.querySelectorAll("#tb-filters input").forEach(inp => inp.value = "");
       recentBtn?.setAttribute("aria-pressed", "false");
-      tabulatorInstance?.clearFilter();
+      twinsBtn?.setAttribute("aria-pressed", "false");
+      // Re-apply rather than clearFilter(): look-alikes stay hidden by default.
+      applyFilters();
       saveState();
     });
   }
@@ -302,16 +355,19 @@
   // clean, and only Back/Forward/Reload restore where the user left off.
   let restoring = false; // true while init() is replaying a saved state
   let restoreScrollY = 0;
-  const KNOWN_FILTER_IDS = ["f-ticker", "f-rank-max", "f-vstrend-max", "f-cagr-min", "f-cagr-max", "f-recent"];
+  const KNOWN_FILTER_IDS = ["f-ticker", "f-rank-max", "f-vstrend-max", "f-cagr-min", "f-cagr-max", "f-recent", "f-twins"];
+  const TOGGLE_IDS = ["f-recent", "f-twins"];
 
   function readState() {
     const filters = {};
     document.querySelectorAll("#tb-filters input").forEach((inp) => {
       if (inp.id) filters[inp.id] = inp.value;
     });
-    // A toggle button, not an input: saved as "1" (on) or "" (off).
-    const recentBtn = document.getElementById("f-recent");
-    if (recentBtn) filters["f-recent"] = recentBtn.getAttribute("aria-pressed") === "true" ? "1" : "";
+    // Toggle buttons, not inputs: saved as "1" (on) or "" (off).
+    TOGGLE_IDS.forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) filters[id] = btn.getAttribute("aria-pressed") === "true" ? "1" : "";
+    });
     const thresholdInput = document.getElementById("lb-threshold");
     return {
       v: 1,
@@ -407,6 +463,9 @@
       `${nChain} dip-chainers (⛓️, ranked down), ` +
       `${nPara} parabolic runners (🚀, ranked down), ` +
       `${results.filter((r) => !r.trend_positive).length} downtrenders (greyed). ` +
+      `${results.filter((r) => r.twin_of).length} look-alikes hidden (≈, one bet per group). ` +
+      `${results.reduce((n, r) => n + (r.n_open_buys || 0), 0)} open BUY signals, ` +
+      `${results.reduce((n, r) => n + (r.expired_buys || []).length, 0)} expired in the last 30 days. ` +
       (nLosers ? `${nLosers} losers (n▲ ≤ ${data.loser_max_up_down_ratio}× n▼) moved to the ` +
         `<a href="${siteBase()}/losers/">Losers</a> page. ` : "") +
       `<small>Generated ${new Date(data.generated_at).toLocaleString()}.</small>`;
@@ -420,6 +479,8 @@
 
     try {
       const data = await loadScreen(thresholdPct);
+      currentThreshold = data.threshold_pct ?? thresholdPct;
+      currentExpiryDays = data.buy_expiry_days ?? 90;
       lastResults = (data.results || []).filter((r) => !r.loser);
       if (metaEl) renderMeta(metaEl, data);
       renderScatter(scatterEl, lastResults);
@@ -493,7 +554,7 @@
       Object.keys(savedState.filters).forEach((id) => {
         const inp = document.getElementById(id);
         if (!inp) return;
-        if (id === "f-recent") inp.setAttribute("aria-pressed", String(savedState.filters[id] === "1"));
+        if (TOGGLE_IDS.includes(id)) inp.setAttribute("aria-pressed", String(savedState.filters[id] === "1"));
         else inp.value = savedState.filters[id];
       });
       await loadAndRender(savedState.threshold ?? defaultThreshold, false, {
