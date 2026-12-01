@@ -131,9 +131,14 @@ def cmd_analyze(args, cfg) -> int:
             a["parabolic_recency_days"], a["chained_max_down_streak"],
             a["chained_deep_run_len"], a["chained_deep_run_count"],
             a["min_events"], min_history_years,
-            loser_max_up_down_ratio=a["loser_max_up_down_ratio"])
+            loser_max_up_down_ratio=a["loser_max_up_down_ratio"],
+            buy_expiry_days=a["buy_expiry_trading_days"],
+            twin_min_corr=a["twin_min_corr"],
+            twin_window_days=a["twin_window_days"],
+            twin_max_vol_ratio=a["twin_max_vol_ratio"])
         m_path = OUTPUT_DIR / f"summary_{n:g}pct.csv"
-        pd.DataFrame(rows).drop(columns=["recent_events"]).to_csv(m_path, index=False)
+        pd.DataFrame(rows).drop(columns=["recent_events", "open_buys",
+                                         "expired_buys", "twins"]).to_csv(m_path, index=False)
         print(f"wrote {m_path} ({len(rows)} tickers)")
     return 0
 
@@ -159,10 +164,15 @@ def _leaderboard_payloads(prices: dict[str, pd.DataFrame], names: dict[str, str]
             a["parabolic_recency_days"], a["chained_max_down_streak"],
             a["chained_deep_run_len"], a["chained_deep_run_count"],
             a["min_events"], min_history_years,
-            loser_max_up_down_ratio=a["loser_max_up_down_ratio"])
+            loser_max_up_down_ratio=a["loser_max_up_down_ratio"],
+            buy_expiry_days=a["buy_expiry_trading_days"],
+            twin_min_corr=a["twin_min_corr"],
+            twin_window_days=a["twin_window_days"],
+            twin_max_vol_ratio=a["twin_max_vol_ratio"])
         out[n] = build_leaderboard(rows, n, years, universe_size=universe_size,
                                    generated_at=generated_at,
-                                   loser_max_up_down_ratio=a["loser_max_up_down_ratio"])
+                                   loser_max_up_down_ratio=a["loser_max_up_down_ratio"],
+                                   buy_expiry_days=a["buy_expiry_trading_days"])
     return out
 
 

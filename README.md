@@ -50,10 +50,37 @@ The signal is the direction of the **latest** threshold event, nothing more:
 - **`SELL`** — the last leg was +10%: a harvest just completed.
 
 It persists until the next event and carries its date, event price, and how
-far price has moved since. There is **no trade tracking** — no positions,
-stops, or time-outs. Acting on a signal is the investor's decision. Note the
-SELL is anchor-based, not entry-based: if interim dips reset the anchor lower,
-a SELL can fire below *your* entry +10% — judge it against your own position.
+far price has moved since. There is **no trade tracking** — no positions.
+Acting on a signal is the investor's decision. Note the SELL is anchor-based,
+not entry-based: if interim dips reset the anchor lower, a SELL can fire below
+*your* entry +10% — judge it against your own position.
+
+### Open BUYs and expiry
+
+Every −10% leg is also tracked as its own **BUY signal**, entered at that
+day's close — Everest's signal, never anyone's fill, so every viewer sees the
+same thing:
+
+- **Target**: the signal's close × 1.10. A deeper dip adds another signal with
+  its own target; an earlier signal's target never moves down with the anchor.
+- **Clock**: 90 trading days (`analyzer.buy_expiry_trading_days`). A signal
+  that hasn't closed at its target by then **expires** ("Expired: exit", shown
+  for 30 days with the close on its expiry day). That is the only loss exit,
+  and it's time-based, not price-based.
+
+Backtest (2024-01 → 2026-11, the point-in-time top-15 list, 10 slots, $100k,
+fills at the close, no fees): exiting at expiry finished at $174k vs $154k for
+holding until the target, and was ahead from 24 of 24 monthly start dates;
+40 days was too short ($127k), 60–120 all beat no expiry.
+
+### Look-alikes
+
+Tickers whose daily returns over the last year correlate at ≥ 0.9 **and**
+whose volatility is within 1.25× are one bet (SPXL/UPRO are the same fund;
+SMH/SOXX trade at 0.99). The higher-ranked one stays and shows `≈+N`; the rest
+are hidden behind **Show look-alikes**. Display only — ranks don't change, so a
+hidden look-alike leaves a gap in the # column. Tunables:
+`analyzer.twin_min_corr`, `twin_window_days`, `twin_max_vol_ratio`.
 
 ## Usage
 

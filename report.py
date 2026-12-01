@@ -39,7 +39,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from reliability import (DEFAULT_CHAINED_DEEP_RUN_COUNT,
+from reliability import (DEFAULT_BUY_EXPIRY_DAYS,
+                         DEFAULT_CHAINED_DEEP_RUN_COUNT,
                          DEFAULT_CHAINED_DEEP_RUN_LEN,
                          DEFAULT_CHAINED_MAX_DOWN_STREAK,
                          DEFAULT_LOSER_MAX_UP_DOWN_RATIO,
@@ -51,6 +52,60 @@ from reliability import (DEFAULT_CHAINED_DEEP_RUN_COUNT,
                          compute_oscillation_summary)
 
 LOSER_FIELDS = ("rank", "ticker", "name", "n_up", "n_down", "loser")
+
+# Look-alike grouping: None means off (the pure-function default). Production
+# passes config analyzer.twin_min_corr / twin_window_days.
+DEFAULT_TWIN_MIN_CORR = None
+DEFAULT_TWIN_WINDOW_DAYS = 252
+DEFAULT_TWIN_MAX_VOL_RATIO = 1.25
+
+
+def mark_twins(rows: list[dict], prices_by_ticker: dict[str, pd.DataFrame],
+               min_corr: float, window_days: int = DEFAULT_TWIN_WINDOW_DAYS,
+               max_vol_ratio: float = DEFAULT_TWIN_MAX_VOL_RATIO) -> None:
+    """Group look-alikes in place: walk ``rows`` in rank order and attach
+    each ticker to the first higher-ranked group leader whose daily returns
+    over the trailing ``window_days`` bars correlate at >= ``min_corr`` AND
+    whose volatility is within ``max_vol_ratio`` of it (either way).
+
+    SPXL and UPRO are the same 3x S&P fund (corr 1.00) and SMH/SOXX trade at
+    0.99 — listing both doubles one bet. Correlation alone is not enough:
+    SPY correlates ~1.0 with SPXL but moves a third as much — same
+    direction, different bet — so the volatility check keeps it separate. Display-only: ranks and sort order
+    are untouched. A grouped row gets ``twin_of`` (its leader) and
+    ``twin_corr``; a leader lists its grouped tickers in ``twins``. Loser rows
+    are skipped (they're hidden anyway), and a pair with fewer than half a
+    window of overlapping returns is never grouped.
+    """
+    for r in rows:
+        r.update(twin_of=None, twin_corr=None, twins=[])
+    live = [r for r in rows if not r.get("loser")]
+    if len(live) < 2:
+        return
+    def _closes(t: str) -> pd.Series:
+        p = prices_by_ticker[t]
+        s = pd.Series(p["close"].to_numpy(dtype=float),
+                      index=pd.to_datetime(p["date"], format="mixed", dayfirst=False))
+        return s[~s.index.duplicated(keep="last")]
+
+    closes = pd.DataFrame({r["ticker"]: _closes(r["ticker"]) for r in live}).sort_index()
+    rets = closes.tail(window_days + 1).pct_change(fill_method=None).iloc[1:]
+    corr = rets.corr(min_periods=max(2, window_days // 2))
+    vol = rets.std()
+    leaders: list[dict] = []
+    for r in live:
+        t = r["ticker"]
+        for lead in leaders:
+            c = corr.at[t, lead["ticker"]]
+            v1, v2 = vol[t], vol[lead["ticker"]]
+            similar_vol = (v1 > 0 and v2 > 0
+                           and max(v1, v2) / min(v1, v2) <= max_vol_ratio)
+            if pd.notna(c) and c >= min_corr and similar_vol:
+                r["twin_of"], r["twin_corr"] = lead["ticker"], round(float(c), 3)
+                lead["twins"].append(t)
+                break
+        else:
+            leaders.append(r)
 
 
 def compute_leaderboard_rows(prices_by_ticker: dict[str, pd.DataFrame],
@@ -65,7 +120,11 @@ def compute_leaderboard_rows(prices_by_ticker: dict[str, pd.DataFrame],
                              chained_deep_run_count: int = DEFAULT_CHAINED_DEEP_RUN_COUNT,
                              min_events: int = DEFAULT_MIN_EVENTS,
                              min_history_years: float | None = DEFAULT_MIN_HISTORY_YEARS,
-                             loser_max_up_down_ratio: float | None = DEFAULT_LOSER_MAX_UP_DOWN_RATIO) -> list[dict]:
+                             loser_max_up_down_ratio: float | None = DEFAULT_LOSER_MAX_UP_DOWN_RATIO,
+                             buy_expiry_days: int | None = DEFAULT_BUY_EXPIRY_DAYS,
+                             twin_min_corr: float | None = DEFAULT_TWIN_MIN_CORR,
+                             twin_window_days: int = DEFAULT_TWIN_WINDOW_DAYS,
+                             twin_max_vol_ratio: float = DEFAULT_TWIN_MAX_VOL_RATIO) -> list[dict]:
     """Per-ticker oscillation summaries, sorted for ranking.
 
     Sort order: steady trend-positive tickers by ``net_legs_per_year`` desc,
@@ -75,7 +134,8 @@ def compute_leaderboard_rows(prices_by_ticker: dict[str, pd.DataFrame],
     trend-positives, then downtrenders; ties break on ticker for
     determinism. Tickers with zero threshold events are dropped (nothing to
     show). ``loser`` (n_up <= loser_max_up_down_ratio * n_down) is a flag
-    only — it does not change the sort order.
+    only — it does not change the sort order. Neither does look-alike
+    grouping (``twin_min_corr``; see ``mark_twins``) — it only labels rows.
     """
     rows = []
     for ticker in sorted(prices_by_ticker):
@@ -90,7 +150,8 @@ def compute_leaderboard_rows(prices_by_ticker: dict[str, pd.DataFrame],
             chained_deep_run_len=chained_deep_run_len,
             chained_deep_run_count=chained_deep_run_count,
             min_events=min_events,
-            min_history_years=min_history_years)
+            min_history_years=min_history_years,
+            buy_expiry_days=buy_expiry_days)
         if s["n_events"] == 0:
             continue
         rows.append({
@@ -104,6 +165,9 @@ def compute_leaderboard_rows(prices_by_ticker: dict[str, pd.DataFrame],
                              r["chained_dips"],
                              r["thin_history"] or r["short_history"],
                              -r["net_legs_per_year"], r["ticker"]))
+    if twin_min_corr is not None:
+        mark_twins(rows, prices_by_ticker, twin_min_corr, twin_window_days,
+                   twin_max_vol_ratio)
     return rows
 
 
@@ -111,7 +175,8 @@ def build_leaderboard(rows: list[dict],
                       threshold_pct: float, lookback_years: float,
                       universe_size: int,
                       generated_at: str,
-                      loser_max_up_down_ratio: float | None = DEFAULT_LOSER_MAX_UP_DOWN_RATIO) -> dict:
+                      loser_max_up_down_ratio: float | None = DEFAULT_LOSER_MAX_UP_DOWN_RATIO,
+                      buy_expiry_days: int | None = DEFAULT_BUY_EXPIRY_DAYS) -> dict:
     """Assemble the JSON payload the dashboard consumes.
 
     Loser rows keep only the fields the Losers page shows — nothing else
@@ -147,6 +212,7 @@ def build_leaderboard(rows: list[dict],
             "up leg = SELL — acting on it is the investor's decision."),
         "threshold_pct": threshold_pct,
         "loser_max_up_down_ratio": loser_max_up_down_ratio,
+        "buy_expiry_days": buy_expiry_days,
         "lookback_years": lookback_years,
         "universe_size": universe_size,
         "results": results,
